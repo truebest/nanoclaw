@@ -19,8 +19,12 @@ WORKDIR /nanoclaw
 
 COPY package.json pnpm-lock.yaml tsconfig.json .npmrc ./
 COPY src ./src
+COPY .claude/skills/add-fluxer ./.claude/skills/add-fluxer
+COPY setup/install-fluxer.sh ./setup/
 COPY container/CLAUDE.md ./container/CLAUDE.md
 COPY container/skills ./container/skills
+
+RUN NANOCLAW_INSTALL_FLUXER_SKIP_VALIDATE=1 bash setup/install-fluxer.sh
 
 RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
     printf '\nonly-built-dependencies[]=better-sqlite3\n' >> .npmrc && \
