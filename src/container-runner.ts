@@ -50,6 +50,8 @@ import {
 import type { AgentGroup, Session } from './types.js';
 
 const onecli = new OneCLI({ url: ONECLI_URL, apiKey: ONECLI_API_KEY });
+const AGENT_CONTAINER_UID = 1000;
+const AGENT_CONTAINER_GID = 1000;
 
 /** Active containers tracked by session ID. */
 const activeContainers = new Map<string, { process: ChildProcess; containerName: string }>();
@@ -141,6 +143,7 @@ async function spawnContainer(session: Session): Promise<void> {
   const { provider, contribution } = resolveProviderContribution(session, agentGroup, containerConfig);
 
   const mounts = buildMounts(agentGroup, session, containerConfig, provider, contribution);
+  prepareAgentWritableMounts(mounts);
   const containerName = `nanoclaw-v2-${agentGroup.folder}-${Date.now()}`;
   // OneCLI agent identifier is always the agent group id — stable across
   // sessions and reversible via getAgentGroup() for approval routing.
@@ -209,6 +212,39 @@ async function spawnContainer(session: Session): Promise<void> {
   });
 }
 
+function prepareAgentWritableMounts(mounts: VolumeMount[]): void {
+  for (const mount of mounts) {
+    if (mount.readonly || !isNanoClawStatePath(mount.hostPath)) continue;
+    makeAgentWritable(mount.hostPath);
+  }
+}
+
+function isNanoClawStatePath(hostPath: string): boolean {
+  const resolved = path.resolve(hostPath);
+  return isPathWithin(path.resolve(DATA_DIR), resolved) || isPathWithin(path.resolve(GROUPS_DIR), resolved);
+}
+
+function isPathWithin(parent: string, child: string): boolean {
+  const relative = path.relative(parent, child);
+  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+}
+
+function makeAgentWritable(targetPath: string): void {
+  if (process.getuid?.() !== 0) return;
+  if (!fs.existsSync(targetPath)) return;
+  try {
+    const stat = fs.lstatSync(targetPath);
+    fs.chownSync(targetPath, AGENT_CONTAINER_UID, AGENT_CONTAINER_GID);
+    fs.chmodSync(targetPath, stat.isDirectory() ? 0o755 : 0o644);
+    if (!stat.isDirectory()) return;
+    for (const entry of fs.readdirSync(targetPath)) {
+      makeAgentWritable(path.join(targetPath, entry));
+    }
+  } catch (err) {
+    log.warn('Failed to prepare agent writable mount', { path: targetPath, err });
+  }
+}
+
 /** Kill a container for a session. */
 export function killContainer(sessionId: string, reason: string, onExit?: () => void): void {
   const entry = activeContainers.get(sessionId);
@@ -269,6 +305,7 @@ export function buildMounts(
   providerContribution: ProviderContainerContribution,
 ): VolumeMount[] {
   const projectRoot = process.cwd();
+  const imageAssetsMode = process.env.NANOCLAW_AGENT_ASSETS_MODE === 'image';
 
   // Default agent surfaces (composed project doc, skill links, provider state
   // dir) apply unless the provider's registration declares it provides its
@@ -327,7 +364,7 @@ export function buildMounts(
   // Shared CLAUDE.md — read-only, imported by the composed entry point via
   // the `.claude-shared.md` symlink inside the group dir.
   const sharedClaudeMd = path.join(process.cwd(), 'container', 'CLAUDE.md');
-  if (defaultSurfaces && fs.existsSync(sharedClaudeMd)) {
+  if (!imageAssetsMode && defaultSurfaces && fs.existsSync(sharedClaudeMd)) {
     mounts.push({ hostPath: sharedClaudeMd, containerPath: '/app/CLAUDE.md', readonly: true });
   }
 
@@ -339,11 +376,13 @@ export function buildMounts(
 
   // Shared agent-runner source — read-only, same code for all groups.
   const agentRunnerSrc = path.join(projectRoot, 'container', 'agent-runner', 'src');
-  mounts.push({ hostPath: agentRunnerSrc, containerPath: '/app/src', readonly: true });
+  if (!imageAssetsMode) {
+    mounts.push({ hostPath: agentRunnerSrc, containerPath: '/app/src', readonly: true });
+  }
 
   // Shared skills — read-only, symlinks in .claude-shared/skills/ point here.
   const skillsSrc = path.join(projectRoot, 'container', 'skills');
-  if (fs.existsSync(skillsSrc)) {
+  if (!imageAssetsMode && fs.existsSync(skillsSrc)) {
     mounts.push({ hostPath: skillsSrc, containerPath: '/app/skills', readonly: true });
   }
 
@@ -433,6 +472,10 @@ async function buildContainerArgs(
   agentIdentifier?: string,
 ): Promise<string[]> {
   const args: string[] = ['run', '--rm', '--name', containerName, '--label', CONTAINER_INSTALL_LABEL];
+  if (process.env.FLUXER_APPLICATION_ID) {
+    args.push('--label', `fluxer.application_id=${process.env.FLUXER_APPLICATION_ID}`);
+    args.push('--label', 'fluxer.managed_bot_child=true');
+  }
 
   // Environment — only vars read by code we don't own.
   // Everything NanoClaw-specific is in container.json (read by runner at startup).
@@ -480,14 +523,18 @@ async function buildContainerArgs(
   // the gateway, we don't spawn. The caller (router or host-sweep) catches
   // the throw, leaves the inbound message pending, and the next sweep tick
   // retries.
-  if (agentIdentifier) {
-    await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });
+  if (ONECLI_URL && ONECLI_API_KEY) {
+    if (agentIdentifier) {
+      await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });
+    }
+    const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });
+    if (!onecliApplied) {
+      throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');
+    }
+    log.info('OneCLI gateway applied', { containerName });
+  } else {
+    log.info('OneCLI gateway skipped; ONECLI_URL/ONECLI_API_KEY are not configured', { containerName });
   }
-  const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });
-  if (!onecliApplied) {
-    throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');
-  }
-  log.info('OneCLI gateway applied', { containerName });
 
   // Override entrypoint: run v2 entry point directly via Bun (no tsc, no stdin).
   args.push('--entrypoint', 'bash');

@@ -3,12 +3,12 @@
 # Runs Claude Agent SDK in isolated Linux VM with browser automation.
 #
 # Runtime split:
-#   - agent-runner (our TypeScript code): Bun, mounted RO at /app/src by host
+#   - agent-runner (our TypeScript code): baked into /app/src for managed
+#     production, optionally overridden by a RO host mount in dev mode
 #   - globally-installed Node CLIs (claude-code, agent-browser, vercel): pnpm + Node
 #
-# Source is never baked in — /app/src is provided by a shared read-only
-# bind mount at runtime (see src/container-runner.ts). Source-only changes
-# never require an image rebuild.
+# Source is baked in for managed production. The host can still mount source
+# over it when NANOCLAW_AGENT_ASSETS_MODE is not "image".
 
 FROM node:22-slim
 
@@ -70,14 +70,17 @@ RUN curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}" && \
     rm -rf /root/.bun
 
 # ---- agent-runner deps -------------------------------------------------------
-# Deps are cached independently of CLI versions. Source is NOT baked in —
-# it's provided by the shared RO mount at runtime.
+# Deps are cached independently of CLI versions.
 WORKDIR /app
 
 COPY agent-runner/package.json agent-runner/bun.lock ./
 
 RUN --mount=type=cache,target=/root/.bun/install/cache \
     bun install --frozen-lockfile
+
+COPY agent-runner/src /app/src
+COPY skills /app/skills
+COPY CLAUDE.md /app/CLAUDE.md
 
 # ---- pnpm + global Node CLIs -------------------------------------------------
 # Most stable first, most frequently bumped last. Bumping claude-code
